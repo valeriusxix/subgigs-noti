@@ -154,12 +154,22 @@ function onHud(text) {
 
 function buildInitScript() {
   const userscript = fs.readFileSync(path.join(__dirname, 'subgigs_script.js'), 'utf8');
-  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS });
+  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS, boot: processStartedAt });
 
   return (
     '(() => {\n' +
     '  const ENV = ' + env + ';\n' +
     '  if (location.hostname !== ENV.host || window.top !== window) return;\n' +
+    '\n' +
+    '  // Failure counters live in the persistent profile. Clear them once per\n' +
+    '  // process start so a redeploy with fixed credentials can log in again.\n' +
+    '  try {\n' +
+    '    if (localStorage.getItem("__gm_boot") !== String(ENV.boot)) {\n' +
+    '      localStorage.removeItem("__gm_sg_login_fails");\n' +
+    '      localStorage.removeItem("__gm_sg_rotate_fails");\n' +
+    '      localStorage.setItem("__gm_boot", String(ENV.boot));\n' +
+    '    }\n' +
+    '  } catch (e) {}\n' +
     '\n' +
     '  const GM_getValue = (key, fallback) => {\n' +
     '    if (key === "sg_user" && ENV.user) return ENV.user;\n' +
@@ -257,7 +267,13 @@ async function launch() {
   startedAt = Date.now();
   lastHud = '';
   log(`opening ${START}`);
-  await page.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  try {
+    await page.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  } catch (e) {
+    // Site slow or down: keep the browser up and let the watchdog retry
+    // every 30s instead of exiting the process.
+    log('first page load failed, watchdog will retry:', e.message);
+  }
 }
 
 async function restart() {
@@ -277,6 +293,9 @@ async function restart() {
   }
 }
 
+const STUCK_MAX_MS = 10 * 60 * 1000;
+let stuckSince = 0;
+
 function busy() {
   return /AUTO LOGIN|RENEWING/.test(lastHud);
 }
@@ -295,6 +314,19 @@ async function watchdog() {
     const onSite = url.hostname === HOST;
     const onLogin = url.pathname.startsWith('/login');
     const onCampaigns = url.pathname.startsWith('/campaigns');
+
+    // A login or renewal takes seconds. Sitting on /login (or showing
+    // AUTO LOGIN / RENEWING) for 10 minutes means the login flow stalled,
+    // e.g. after one rejected attempt: start a fresh browser so it retries.
+    // LOGIN FAILED is a deliberate stop after 3 attempts, so leave it alone.
+    const stuck = ((onSite && onLogin) || busy()) && !/LOGIN FAILED/.test(lastHud);
+    if (!stuck) stuckSince = 0;
+    else if (!stuckSince) stuckSince = Date.now();
+    else if (Date.now() - stuckSince > STUCK_MAX_MS) {
+      log(`stuck on ${url.pathname} ("${lastHud || 'no badge'}") for 10m — restarting browser`);
+      stuckSince = 0;
+      return restart();
+    }
     if ((!onSite || (!onLogin && !onCampaigns)) && !busy()) {
       log(`on ${url.pathname}, going back to /campaigns`);
       await page.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
